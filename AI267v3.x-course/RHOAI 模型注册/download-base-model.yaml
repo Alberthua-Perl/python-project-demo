@@ -1,0 +1,129 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: model-downloader-script
+  namespace: model-registry
+data:
+  download_and_upload.py: |
+    import os
+    import boto3
+    import botocore  # 👈 新增：用于捕获底层连接异常
+    from huggingface_hub import snapshot_download
+
+    # ==================== 配置參數 ====================
+    MODEL_ID = "Qwen/Qwen2.5-0.5B-Instruct"  #修改模型ID
+    LOCAL_DIR = "/tmp/Qwen2.5-0.5B-Instruct" #修改模型存放的本地目錄
+    BUCKET_NAME = "models"
+    S3_FOLDER_PREFIX = "base-model/Qwen2.5-0.5B-Instruct" #修改S3存放的目錄前綴
+
+    MINIO_ENDPOINT = os.getenv("AWS_S3_ENDPOINT", "http://minio-service.minio.svc.cluster.local:9000")
+    ACCESS_KEY = os.getenv("AWS_ACCESS_KEY_ID", "minio")
+    SECRET_KEY = os.getenv("AWS_SECRET_ACCESS_KEY", "minio123")
+
+    # ==================== 步驟 A：從 HuggingFace 拉取模型 ====================
+    print(f"🪐 正在從 Hugging Face 官方鏡像源下載 {MODEL_ID} 的完整權重...")
+    os.makedirs(LOCAL_DIR, exist_ok=True)
+
+    snapshot_download(
+        repo_id=MODEL_ID,
+        local_dir=LOCAL_DIR,
+        ignore_patterns=["*.msgpack", "*.h5", "*.ot"]
+    )
+    print("✅ 原始基礎模型已成功拉取並暫存到本地！")
+
+    # ==================== 步骤 B：初始化 S3 客户端并自动建桶 ====================
+    s3 = boto3.client(
+        "s3", 
+        endpoint_url=MINIO_ENDPOINT, 
+        aws_access_key_id=ACCESS_KEY, 
+        aws_secret_access_key=SECRET_KEY
+    )
+
+    # 💡 核心优化：全自动检测并创建存储桶
+    try:
+        s3.head_bucket(Bucket=BUCKET_NAME)
+        print(f"🪣 檢測到 MinIO 中已存在儲存桶 '{BUCKET_NAME}'。")
+    except botocore.exceptions.ClientError as e:
+        error_code = e.response.get('Error', {}).get('Code')
+        if error_code in ['404', 'NoSuchBucket']:
+            print(f"🪣 儲存桶 '{BUCKET_NAME}' 不存在，正在全自動為您創建...")
+            s3.create_bucket(Bucket=BUCKET_NAME)
+            print(f"✅ 儲存桶 '{BUCKET_NAME}' 創建成功！")
+        else:
+            print(f"❌ 檢查儲存桶時發生未知錯誤: {e}")
+            raise e
+
+    # ==================== 步骤 C：全自動同步推送到 MinIO ====================
+    print(f"🚚 正在將模型資產同步上傳到 MinIO 的 '{BUCKET_NAME}/{S3_FOLDER_PREFIX}'...")
+    
+    upload_count = 0
+    for root, dirs, files in os.walk(LOCAL_DIR):
+        for file in files:
+            local_path = os.path.join(root, file)
+            relative_path = os.path.relpath(local_path, LOCAL_DIR)
+            s3_key = f"{S3_FOLDER_PREFIX}/{relative_path}"
+            
+            s3.upload_file(local_path, BUCKET_NAME, s3_key)
+            upload_count += 1
+            print(f"-> 已同步至目錄: {s3_key}")
+            
+    print("\n" + "="*50)
+    print(f"🎉 大功告成！共成功離線化同步 {upload_count} 個原始模型資產檔案！")
+    print("="*50)
+
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: qwen-model-sync
+  namespace: model-registry
+spec:
+  backoffLimit: 3
+  template:
+    metadata:
+      labels:
+        app: qwen-model-sync
+    spec:
+      restartPolicy: OnFailure
+      volumes:
+        - name: script-volume
+          configMap:
+            name: model-downloader-script
+        - name: cache-volume
+          emptyDir: {}
+      containers:
+        - name: downloader
+          image: registry.access.redhat.com/ubi9/python-311:latest
+          imagePullPolicy: IfNotPresent
+          command:
+            - /bin/bash
+            - -c
+            - |
+              pip install -q huggingface_hub boto3 "click==8.1.8"
+              python /opt/app-root/src/download_and_upload.py
+          env:
+            - name: AWS_S3_ENDPOINT
+              value: "http://minio-service.model-registry.svc.cluster.local:9000"
+            - name: AWS_ACCESS_KEY_ID
+              valueFrom:
+                secretKeyRef:
+                  name: minio-secret
+                  key: minio_root_user
+            - name: AWS_SECRET_ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: minio-secret
+                  key: minio_root_password
+          volumeMounts:
+            - name: script-volume
+              mountPath: /opt/app-root/src/download_and_upload.py
+              subPath: download_and_upload.py
+            - name: cache-volume
+              mountPath: /tmp
+          resources:
+            requests:
+              cpu: "1"
+              memory: 2Gi
+            limits:
+              cpu: "2"
+              memory: 4Gi

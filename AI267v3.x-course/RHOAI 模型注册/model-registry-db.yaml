@@ -1,0 +1,122 @@
+apiVersion: v1
+kind: Secret
+metadata:
+  name: model-registry-db-secret
+  namespace: model-registry
+type: Opaque
+stringData:
+  # 💡 这里的 Key 必须与下方 Deployment env 中的 key 完全一致
+  POSTGRESQL_USER: registry_user
+  POSTGRESQL_PASSWORD: registry_password123
+  POSTGRESQL_DATABASE: model_registry_metadata
+
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: model-registry-db-pvc
+  namespace: model-registry
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 10Gi
+
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: model-registry-db
+  namespace: model-registry
+  labels:
+    app: model-registry-db
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: model-registry-db
+  template:
+    metadata:
+      labels:
+        app: model-registry-db
+    spec:
+      volumes:
+        - name: db-storage
+          persistentVolumeClaim:
+            claimName: model-registry-db-pvc
+      containers:
+        - name: postgresql
+          image: quay.io/sclorg/postgresql-15-c9s:latest
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: postgres
+              containerPort: 5432
+              protocol: TCP
+          env:
+            - name: POSTGRESQL_USER
+              valueFrom:
+                secretKeyRef:
+                  name: model-registry-db-secret
+                  key: POSTGRESQL_USER
+            - name: POSTGRESQL_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: model-registry-db-secret
+                  key: POSTGRESQL_PASSWORD
+            - name: POSTGRESQL_DATABASE
+              valueFrom:
+                secretKeyRef:
+                  name: model-registry-db-secret
+                  key: POSTGRESQL_DATABASE
+          volumeMounts:
+            - name: db-storage
+              mountPath: /var/lib/pgsql/data
+              subPath: pgdata
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              cpu: "1"
+              memory: 1Gi
+          livenessProbe:
+            exec:
+              command:
+                - pg_isready
+                - -U
+                - $(POSTGRESQL_USER)
+                - -d
+                - $(POSTGRESQL_DATABASE)
+            initialDelaySeconds: 30
+            periodSeconds: 10
+            timeoutSeconds: 5
+          readinessProbe:
+            exec:
+              command:
+                - pg_isready
+                - -U
+                - $(POSTGRESQL_USER)
+                - -d
+                - $(POSTGRESQL_DATABASE)
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 5
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: model-registry-db-service
+  namespace: model-registry
+spec:
+  type: ClusterIP
+  selector:
+    app: model-registry-db
+  ports:
+    - name: postgres
+      protocol: TCP
+      port: 5432
+      targetPort: postgres
